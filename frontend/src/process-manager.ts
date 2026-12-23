@@ -218,6 +218,10 @@ export class ProcessManager {
   // Whether the process monitor should stay connected for the current SSH session. Set false
   // when the user tears the session down (reset) so an unexpected drop is not mistaken for one.
   private wantConnection = false;
+  // The monitor is started only while the process panel is visible. The old behavior
+  // started an infinite remote `top` loop as soon as SSH became ready, even when the
+  // user never opened the panel.
+  private active = false;
   private url: string | null = null;
   private reconnectTimer: number | null = null;
   private reconnectAttempts = 0;
@@ -279,10 +283,15 @@ export class ProcessManager {
   }
 
   attach(url: string): void {
-    this.wantConnection = true;
     this.url = url;
     this.reconnectAttempts = 0;
     this.resetSocket();
+    if (!this.active) {
+      this.wantConnection = false;
+      this.setStatus('打开“进程”面板后启动监控。', 'Open the Processes panel to start monitoring.');
+      return;
+    }
+    this.wantConnection = true;
     const target = new URL(url, window.location.href);
     if (target.origin !== window.location.origin || target.pathname !== '/api/processes') {
       throw new Error('Process WebSocket must use the current origin');
@@ -300,7 +309,7 @@ export class ProcessManager {
         );
       }
       this.reconnectAttempts = 0;
-      socket.send(JSON.stringify({ type: 'process_start' }));
+      if (this.active) socket.send(JSON.stringify({ type: 'process_start' }));
     });
     socket.addEventListener('message', (event) => {
       if (!this.isCurrent(socket, generation) || typeof event.data !== 'string') return;
@@ -325,6 +334,20 @@ export class ProcessManager {
         }
       }
     });
+  }
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (!active) {
+      this.wantConnection = false;
+      this.clearReconnectTimer();
+      this.resetSocket();
+      this.snapshot = null;
+      this.render();
+      return;
+    }
+    if (this.url && !this.socket) this.attach(this.url);
   }
 
   reset(): void {

@@ -221,6 +221,9 @@ export class FileManager {
   private statusCopy: LocalizedText = DISCONNECTED;
   /** Auto-reconnect state: true while the SSH session is alive and we want a file channel. */
   private wantConnection = false;
+  // SFTP is attached only while the Files panel is visible. The SSH shell should not
+  // create a second WebSocket and SFTP channel before the user asks for file access.
+  private active = false;
   /** Last attach URL, saved for reconnection. */
   private url: string | null = null;
   /** Pending reconnect timer id, null when idle. */
@@ -250,8 +253,12 @@ export class FileManager {
   attach(url: string): void {
     this.clearReconnectTimer();
     this.reset();
-    this.wantConnection = true;
     this.url = url;
+    if (!this.active) {
+      this.setStatus({ zh: '打开“文件”面板后连接文件服务。', en: 'Open the Files panel to connect to file service.' });
+      return;
+    }
+    this.wantConnection = true;
     let target: URL;
     try {
       target = new URL(url, window.location.href);
@@ -321,6 +328,22 @@ export class FileManager {
     if (!this.isSocketOpen()) return;
     this.send({ type: 'sftp_init' });
     this.setStatus({ zh: '正在初始化 SFTP…', en: 'Initializing SFTP…' });
+  }
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (!active) {
+      // A hidden file panel must not keep an idle SFTP WebSocket (or its
+      // reconnect loop) alive. Preserve the attach URL so reopening the panel
+      // can create a fresh channel. An active transfer is allowed to finish;
+      // completion paths close the channel once the panel is hidden.
+      this.wantConnection = false;
+      this.clearReconnectTimer();
+      if (!this.hasTransfer()) this.reset();
+      return;
+    }
+    if (this.url && !this.socket) this.attach(this.url);
   }
 
   reset(): void {
@@ -962,6 +985,7 @@ export class FileManager {
     this.setStatus({ zh: `已上传 ${state.file.name}`, en: `Uploaded ${state.file.name}` });
     this.updateControls();
     this.refresh();
+    if (!this.active) this.reset();
   }
 
   private handleDownloadStart(message: JsonRecord): void {
@@ -1032,6 +1056,7 @@ export class FileManager {
     this.hideProgress();
     this.setStatus({ zh: `已下载 ${state.name}`, en: `Downloaded ${state.name}` });
     this.updateControls();
+    if (!this.active) this.reset();
   }
 
   private handleServerError(message: JsonRecord): void {
@@ -1131,6 +1156,7 @@ export class FileManager {
     this.pending.delete(state.requestId);
     this.abortTransfers(true);
     this.setStatus({ zh: '传输已取消', en: 'Transfer cancelled' });
+    if (!this.active) this.reset();
   }
 
   private requestTransferCancel(): void {

@@ -27,6 +27,13 @@ export interface ReconnectConfig {
   onLog?: (entry: ReconnectLogEntry) => void;
   /** 确定性失败不能靠重复连接恢复；默认不改变其他通道的重连策略。 */
   nonRetryableCloseCodes?: number[];
+  /** Maximum reconnect cycles started in the rolling window. */
+  maxCyclesPerWindow?: number;
+  reconnectWindowMs?: number;
+  /** Stop after this many disconnects whose lifetime falls in the periodic range. */
+  periodicDropThreshold?: number;
+  periodicDropMinMs?: number;
+  periodicDropMaxMs?: number;
 }
 
 export interface ReconnectLogEntry {
@@ -40,6 +47,8 @@ export interface ReconnectLogEntry {
   code?: number;
   /** WebSocket close reason (disconnect event only). */
   reason?: string;
+  /** Connection lifetime in milliseconds for a disconnect event. */
+  lifetimeMs?: number;
   /** Current attempt number (1-based). */
   attempt?: number;
   /** Configured maximum attempts. */
@@ -56,6 +65,15 @@ export class WebSocketReconnectManager {
   private onConnect: (attempt: number) => WebSocket | Promise<WebSocket>;
   private onLog?: (entry: ReconnectLogEntry) => void;
   private nonRetryableCloseCodes: number[];
+  private maxCyclesPerWindow: number;
+  private reconnectWindowMs: number;
+  private periodicDropThreshold: number;
+  private periodicDropMinMs: number;
+  private periodicDropMaxMs: number;
+  private reconnectWindowStartedAt = 0;
+  private reconnectCyclesInWindow = 0;
+  private periodicDrops = 0;
+  private connectedAt = 0;
   private socket: WebSocket | null = null;
   private destroyed = false;
   private reconnecting = false;
@@ -69,6 +87,11 @@ export class WebSocketReconnectManager {
     this.onConnect = config.onConnect;
     this.onLog = config.onLog;
     this.nonRetryableCloseCodes = config.nonRetryableCloseCodes ?? [];
+    this.maxCyclesPerWindow = config.maxCyclesPerWindow ?? Number.POSITIVE_INFINITY;
+    this.reconnectWindowMs = config.reconnectWindowMs ?? 10 * 60 * 1000;
+    this.periodicDropThreshold = config.periodicDropThreshold ?? Number.POSITIVE_INFINITY;
+    this.periodicDropMinMs = config.periodicDropMinMs ?? 4 * 60 * 1000;
+    this.periodicDropMaxMs = config.periodicDropMaxMs ?? 6 * 60 * 1000;
   }
 
   /**
@@ -85,6 +108,10 @@ export class WebSocketReconnectManager {
     // re-attached (the existing listener already calls handleClose).
     if (this.socket === socket) return;
     this.socket = socket;
+    this.connectedAt = socket.readyState === WebSocket.OPEN ? Date.now() : 0;
+    if (this.connectedAt === 0) socket.addEventListener('open', () => {
+      if (this.socket === socket) this.connectedAt = Date.now();
+    }, { once: true });
     this.socket.addEventListener('close', (event: CloseEvent) => this.handleClose(event));
   }
 
@@ -100,6 +127,9 @@ export class WebSocketReconnectManager {
     this.socket = null;
     this.reconnecting = false;
     this.attempt = 0;
+    this.connectedAt = 0;
+    this.reconnectCyclesInWindow = 0;
+    this.periodicDrops = 0;
   }
 
   /**
@@ -119,17 +149,32 @@ export class WebSocketReconnectManager {
     // reconnection cycle.
     if (event.target !== this.socket) return;
 
+    const lifetime = this.connectedAt > 0 ? Date.now() - this.connectedAt : 0;
     this.log({
       timestamp: new Date().toISOString(),
       id: this.id,
       event: 'disconnect',
       code: event.code,
       reason: event.reason,
+      lifetimeMs: lifetime,
     });
 
     // Normal closures (user-initiated or "no status") should never reconnect.
     if (event.code === 1000 || event.code === 1005) {
       return;
+    }
+
+    this.connectedAt = 0;
+    if (lifetime >= this.periodicDropMinMs && lifetime <= this.periodicDropMaxMs) {
+      this.periodicDrops++;
+      if (this.periodicDrops >= this.periodicDropThreshold) {
+        this.reconnecting = false;
+        this.log({ timestamp: new Date().toISOString(), id: this.id, event: 'give_up', attempt: this.periodicDrops, maxAttempts: this.periodicDropThreshold });
+        this.reset();
+        return;
+      }
+    } else if (lifetime > 0) {
+      this.periodicDrops = 0;
     }
 
     if (this.nonRetryableCloseCodes.includes(event.code)) {
@@ -151,6 +196,17 @@ export class WebSocketReconnectManager {
 
   private startReconnect(): void {
     if (this.destroyed || this.reconnecting) return;
+    const now = Date.now();
+    if (!this.reconnectWindowStartedAt || now - this.reconnectWindowStartedAt >= this.reconnectWindowMs) {
+      this.reconnectWindowStartedAt = now;
+      this.reconnectCyclesInWindow = 0;
+    }
+    if (this.reconnectCyclesInWindow >= this.maxCyclesPerWindow) {
+      this.log({ timestamp: new Date().toISOString(), id: this.id, event: 'give_up', attempt: this.reconnectCyclesInWindow, maxAttempts: this.maxCyclesPerWindow });
+      this.reset();
+      return;
+    }
+    this.reconnectCyclesInWindow++;
     this.reconnecting = true;
     this.attempt = 0;
     this.tryReconnect();
@@ -216,6 +272,7 @@ export class WebSocketReconnectManager {
 
       const onConnectSuccess = (): void => {
         if (this.destroyed || this.socket !== newSocket) return;
+        this.connectedAt = Date.now();
         this.reconnecting = false;
         this.log({
           timestamp: new Date().toISOString(),
@@ -228,6 +285,7 @@ export class WebSocketReconnectManager {
 
       // Re-attach the close listener so future drops are also handled.
       this.socket = newSocket;
+      this.connectedAt = newSocket.readyState === WebSocket.OPEN ? Date.now() : 0;
       this.socket.addEventListener('close', (event: CloseEvent) => this.handleClose(event));
 
       // Only declare success after the WebSocket actually opens —
@@ -265,6 +323,7 @@ export class WebSocketReconnectManager {
     const parts: string[] = [];
     if (entry.code !== undefined) parts.push(`code=${entry.code}`);
     if (entry.reason !== undefined && entry.reason !== '') parts.push(`reason="${entry.reason}"`);
+    if (entry.lifetimeMs !== undefined) parts.push(`lifetime=${entry.lifetimeMs}ms`);
     if (entry.attempt !== undefined && entry.maxAttempts !== undefined) {
       parts.push(`attempt=${entry.attempt}/${entry.maxAttempts}`);
     }

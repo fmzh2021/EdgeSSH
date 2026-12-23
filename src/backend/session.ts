@@ -242,6 +242,10 @@ export class SSHSession {
     }
   }
 
+  // A transparent PTY cannot reliably tell whether the remote shell is waiting at a prompt
+  // or running a silent long-lived command (for example `codex` or `sleep 3600`). A fixed
+  // inactivity timeout would therefore terminate legitimate work, so lifecycle cleanup is
+  // driven by explicit socket close, page teardown, and reconnect circuit breaking instead.
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
     if (this.phase === 'closed') return;
     if (message instanceof ArrayBuffer) {

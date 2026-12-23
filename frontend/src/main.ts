@@ -113,9 +113,9 @@ declare global {
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 const LANGUAGE_STORAGE_KEY = 'workers-webssh.language';
 const MAX_KEY_BYTES = 65_536;
-const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
 const SERVER_CLOSE_AUTH_DEFECT = 4001;
+const SERVER_CLOSE_IDLE_TIMEOUT = 4003;
 const CLIENT_CLOSE_PROTOCOL_ERROR = 4002;
 
 function loadLanguage(): Language {
@@ -394,7 +394,6 @@ let socket: WebSocket | null = null;
 let connectionState: ConnectionState = 'idle';
 let sessionStartedAt = 0;
 let uptimeTimer: number | null = null;
-let pingTimer: number | null = null;
 let pendingHostKey: HostKeyPrompt | null = null;
 let currentTargetKey = '';
 let currentTargetLabel = '';
@@ -1336,17 +1335,11 @@ function startTimers(): void {
   sessionStartedAt = Date.now();
   updateUptime();
   uptimeTimer = window.setInterval(updateUptime, 1_000);
-  pingTimer = window.setInterval(() => {
-    if (socket?.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify({ type: 'ping' }));
-  }, PING_INTERVAL_MS);
 }
 
 function stopTimers(): void {
   if (uptimeTimer !== null) window.clearInterval(uptimeTimer);
-  if (pingTimer !== null) window.clearInterval(pingTimer);
   uptimeTimer = null;
-  pingTimer = null;
   sessionStartedAt = 0;
 }
 
@@ -1407,6 +1400,8 @@ function setWorkspaceTab(tab: WorkspaceTab | null, focus = false, rovingTab = ta
   const processesActive = tab === 'processes';
   const logActive = tab === 'log';
   activeWorkspaceTab = tab;
+  fileManager.setActive(filesActive);
+  processManager.setActive(processesActive);
   ui.terminalCard.classList.toggle('workspace-panel-open', tab !== null);
   ui.fileManagerPanel.hidden = !filesActive;
   ui.processManagerPanel.hidden = !processesActive;
@@ -1735,7 +1730,15 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
 
 /** Handles reconnect lifecycle events and updates the SSH UI accordingly. */
 function handleSshReconnectLog(entry: ReconnectLogEntry): void {
-  if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_AUTH_DEFECT) {
+  if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_IDLE_TIMEOUT) {
+    sshReconnectManager?.reset();
+    sshReconnectManager = null;
+    reconnectParams = null;
+    const reason = bilingual('SSH 会话因 10 分钟无用户输入已关闭。', 'SSH session closed after 10 minutes without user input.');
+    event(reason, 'disconnect', true);
+    toast(reason, 'info');
+    failActiveConnection(socket, 'SSH idle timeout', messageTranslation(reason));
+  } else if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_AUTH_DEFECT) {
     // 控制帧丢失时以关闭码兜底；统一覆盖首次连接和重连工厂创建的 socket。
     sshReconnectManager?.reset();
     sshReconnectManager = null;
@@ -1867,7 +1870,13 @@ async function connect(): Promise<void> {
       id: 'SSH',
       onConnect: createSshReconnectFactory(),
       onLog: handleSshReconnectLog,
-      nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT],
+      nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT, SERVER_CLOSE_IDLE_TIMEOUT],
+      maxAttempts: 2,
+      maxCyclesPerWindow: 3,
+      reconnectWindowMs: 10 * 60 * 1000,
+      periodicDropThreshold: 2,
+      periodicDropMinMs: 4 * 60 * 1000,
+      periodicDropMaxMs: 6 * 60 * 1000,
     });
     sshReconnectManager.attach(activeSocket);
 
