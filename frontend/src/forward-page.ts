@@ -3,7 +3,7 @@ import './forward-page.css';
 
 const FORWARD_SESSION_STORAGE_KEY = 'edgessh.forwarding-session';
 const FORWARD_RULE_SESSION_KEY = 'edgessh.forwarding-rule';
-const FORWARD_RETENTION_MS = 8 * 60 * 1000;
+const FORWARD_RETENTION_MS = 30 * 1000;
 
 interface ForwardRule {
   id: string;
@@ -400,7 +400,7 @@ export class ForwardPage {
       if (this.popup && !this.popup.closed) this.popup.location.replace(url);
       else link.hidden = false;
       this.popup = null;
-      this.message(`已转发 127.0.0.1:${this.port.value} · 授权至 ${new Date(expiresAt).toLocaleTimeString()} · 离开页面后保持 8 分钟`);
+      this.message(`已转发 127.0.0.1:${this.port.value} · 授权至 ${new Date(expiresAt).toLocaleTimeString()} · 离开页面后保持 30 秒`);
     } catch (error) {
       if (generation === this.generation) this.stop(error instanceof Error ? error.message : '创建转发失败。');
     } finally { if (generation === this.generation) { this.busy = false; this.render(); } }
@@ -444,7 +444,7 @@ export class ForwardPage {
   }
 
   private rememberSession(): void {
-    // 这里只保存无权访问 SSH 的 DO 标识；账户校验和 8 分钟期限仍由 Worker 决定。
+    // 这里只保存无权访问 SSH 的 DO 标识；账户校验和 30 秒期限仍由 Worker 决定。
     if (this.sessionId) {
       localStorage.setItem(FORWARD_SESSION_STORAGE_KEY, this.sessionId);
       if (this.selectedRuleId) localStorage.setItem(FORWARD_RULE_SESSION_KEY, this.selectedRuleId);
@@ -454,7 +454,7 @@ export class ForwardPage {
   private scheduleRetention(expiresAt: number): void {
     clearTimeout(this.retentionTimer);
     this.retentionDeadline = expiresAt;
-    this.retentionTimer = setTimeout(() => this.stop('后台保持 8 分钟已结束，转发已自动停止。'),
+    this.retentionTimer = setTimeout(() => this.stop('后台保持 30 秒已结束，转发已自动停止。'),
       Math.max(0, expiresAt - Date.now()));
   }
 

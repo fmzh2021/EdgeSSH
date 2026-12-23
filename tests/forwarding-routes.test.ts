@@ -111,7 +111,7 @@ test('ForwardingState rejects cross-mode grants and clear invalidates both paths
 test('ForwardingState reports restorable metadata and applies the retention deadline', async () => {
   const state = new ForwardingState();
   const session = fakeSession();
-  const retainedUntil = Date.now() + 8 * 60_000;
+  const retainedUntil = Date.now() + 30_000;
   await state.create(session, 8080, 'https://main.test', sessionId, 'trusted', retainedUntil);
   assert.equal(state.owns(session), true);
   assert.deepEqual(state.status(retainedUntil), {

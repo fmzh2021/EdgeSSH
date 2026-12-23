@@ -42,7 +42,7 @@ async function forwardingFixture(page: Page, previewAvailable = true, noHosts = 
     if (path === '/api/forwarding' && route.request().method() === 'GET') {
       if (requestURL.searchParams.has('session')) {
         return route.fulfill({ json: active
-          ? { active: true, port: 8080, mode: 'trusted', expiresAt: retainedExpiresAt || Date.now() + 480000 }
+          ? { active: true, port: 8080, mode: 'trusted', expiresAt: retainedExpiresAt || Date.now() + 30000 }
           : { active: false } });
       }
       return route.fulfill({ json: { previewAvailable } });
@@ -63,7 +63,7 @@ async function forwardingFixture(page: Page, previewAvailable = true, noHosts = 
     sockets.push(ws);
     const index = sockets.length - 1;
     closed[index] = false;
-    ws.onClose(() => { closed[index] = true; retainedExpiresAt = Date.now() + 480000; void ws.close(); });
+    ws.onClose(() => { closed[index] = true; retainedExpiresAt = Date.now() + 30000; void ws.close(); });
     ws.onMessage((raw) => {
       const message = JSON.parse(String(raw));
       calls.push(message);
@@ -183,7 +183,7 @@ test('连接转发发送 forward 协议并提供弹窗拦截回退链接，停�
   await page.screenshot({ path: testInfo.outputPath('forwarding-desktop.png'), fullPage: true });
 });
 
-test('离开转发页后保持 8 分钟，返回页面可查看并手动停止', async ({ page }) => {
+test('离开转发页后保持 30 秒，返回页面可查看并手动停止', async ({ page }) => {
   const { calls, sockets, closed } = await forwardingFixture(page);
   await startForward(page);
   await expect.poll(() => sockets.length).toBe(1);
