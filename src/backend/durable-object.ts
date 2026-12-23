@@ -28,7 +28,10 @@ interface SFTPAttachToken {
 }
 type AuxiliaryAttachToken = SFTPAttachToken;
 const TICKET_STORAGE_KEY = 'session-ticket';
+const SESSION_ID_STORAGE_KEY = 'session-id';
 const SFTP_ATTACH_TOKEN_TTL_MS = 10 * 60 * 1000;
+const SESSION_LEASE_RENEWAL_MS = 30 * 60 * 1000;
+const SESSION_LEASE_TTL_SECONDS = 60 * 60;
 const SFTP_ATTACH_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
 
@@ -84,12 +87,15 @@ export class SSHSessionDO implements DurableObject {
     if (url.pathname === '/ticket' && request.method === 'POST') {
       const ip = request.headers.get('x-client-ip') ?? 'unknown';
       if (!/^[0-9a-f:.]{2,64}$|^local$|^unknown$/i.test(ip)) return Response.json({ error: 'Invalid client address' }, { status: 400 });
+      const sessionId = request.headers.get('x-session-id');
+      if (!sessionId || !/^[a-f0-9]{64}$/i.test(sessionId)) return Response.json({ error: 'Invalid session identifier' }, { status: 400 });
       const secret = crypto.getRandomValues(new Uint8Array(32));
       const created = await createTicket(secret, ip);
       const stored = await this.state.storage.transaction(async (tx) => {
         if (await tx.get(TICKET_STORAGE_KEY)) return false;
         await tx.put(TICKET_STORAGE_KEY, { secret: Array.from(secret), expiresAt: created.expiresAt, ip } satisfies StoredTicket);
         await tx.put('account-id', accountId);
+        await tx.put(SESSION_ID_STORAGE_KEY, sessionId);
         await tx.setAlarm(created.expiresAt);
         return true;
       });
@@ -257,6 +263,7 @@ export class SSHSessionDO implements DurableObject {
       pending.socket = undefined;
       ws.serializeAttachment({ role: 'main', phase: 'connected' } satisfies MainAttachment);
       await ssh.start();
+      await this.state.storage.setAlarm?.(Date.now() + SESSION_LEASE_RENEWAL_MS);
     } catch (error) {
       this.reject(ws, error instanceof Error ? error.message : String(error), !(error instanceof SSHAuthDefectError));
     }
@@ -276,6 +283,14 @@ export class SSHSessionDO implements DurableObject {
 
   async alarm(): Promise<void> {
     await this.state.storage.delete(TICKET_STORAGE_KEY);
+    const activeWebSockets = this.state.getWebSockets().some((ws) =>
+      ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING);
+    if (activeWebSockets) {
+      await this.renewSessionLease();
+      await this.state.storage.setAlarm?.(Date.now() + SESSION_LEASE_RENEWAL_MS);
+      return;
+    }
+    await this.releaseSessionLease();
     await this.state.storage.delete('account-id');
   }
 
@@ -305,8 +320,9 @@ export class SSHSessionDO implements DurableObject {
       // replay race without retaining authorization material after an attempt.
       await tx.delete(TICKET_STORAGE_KEY);
       await tx.deleteAlarm();
-      // 清理最终闲置对象的授权元数据；活跃连接不依赖此定时器继续传输。
-      await tx.setAlarm(Date.now() + 7 * 86400_000);
+      // 票据已消费后改为低频检查租约；不能用进程定时器，否则会让
+      // Durable Object 常驻并破坏 WebSocket hibernation。
+      await tx.setAlarm(Date.now() + SESSION_LEASE_RENEWAL_MS);
       // 不校验 stored.ip !== ip：反代/CDN（如腾讯云 EdgeOne）多节点回源会让
       // CF-Connecting-IP 在签发与使用两次请求间不一致，导致 ticket 误判失效
       // （概率性 "WebSocket 传输错误"）。详见 verifyTicket 注释。stored.ip 保留用于审计。
@@ -539,6 +555,24 @@ export class SSHSessionDO implements DurableObject {
     }
     this.sessions.get(ws)?.close(true);
     this.sessions.delete(ws);
+    void this.releaseSessionLease();
+  }
+
+  private async renewSessionLease(): Promise<void> {
+    const sessionId = await this.state.storage.get<string>(SESSION_ID_STORAGE_KEY);
+    if (!sessionId) return;
+    try {
+      await this.env.DB.prepare('UPDATE active_sessions SET expires_at = ? WHERE id = ?')
+        .bind(Math.floor(Date.now() / 1000) + SESSION_LEASE_TTL_SECONDS, sessionId).run();
+    } catch { /* the existing expiry remains the fallback */ }
+  }
+
+  private async releaseSessionLease(): Promise<void> {
+    const sessionId = await this.state.storage.get<string>(SESSION_ID_STORAGE_KEY);
+    if (!sessionId) return;
+    try { await this.env.DB.prepare('DELETE FROM active_sessions WHERE id = ?').bind(sessionId).run(); } catch { /* lease expiry remains the fallback */ }
+    const storage = this.state.storage as DurableObjectStorage & { delete?: (key: string) => Promise<boolean> };
+    if (typeof storage.delete === 'function') await storage.delete(SESSION_ID_STORAGE_KEY);
   }
 
   private forwardingRetentionDeadline(session = this.forwarding.currentSession()): number | undefined {

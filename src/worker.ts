@@ -33,12 +33,24 @@ async function sessionTicket(request: Request, env: Env, accountId: string): Pro
   const fields = Object.keys(body as Record<string, unknown>);
   if (fields.length > 0) return jsonError('Unsupported request field', 400);
   const id = env.SSH_SESSIONS.newUniqueId();
+  const sessionId = id.toString();
+  const now = Math.floor(Date.now() / 1000);
+  const maxSessions = Math.max(1, Math.min(10, Math.floor(Number(env.MAX_ACTIVE_SESSIONS ?? 5)) || 5));
+  const lease = await env.DB.prepare(
+    `INSERT INTO active_sessions (id, account_id, expires_at)
+     SELECT ?, ?, ?
+     WHERE (SELECT COUNT(*) FROM active_sessions WHERE account_id = ? AND expires_at > ?) < ?`,
+  ).bind(sessionId, accountId, now + 3600, accountId, now, maxSessions).run();
+  if (lease.meta.changes !== 1) return jsonError(`最多同时保持 ${maxSessions} 个 SSH 会话，请先关闭其他会话。`, 429);
   const stub = env.SSH_SESSIONS.get(id);
   const response = await stub.fetch(new Request('https://session.internal/ticket', {
     method: 'POST',
-    headers: { 'x-client-ip': clientAddress(request), 'x-account-id': accountId },
+    headers: { 'x-client-ip': clientAddress(request), 'x-account-id': accountId, 'x-session-id': sessionId },
   }));
-  if (!response.ok) return jsonError('Unable to create a session ticket', 503);
+  if (!response.ok) {
+    await env.DB.prepare('DELETE FROM active_sessions WHERE id = ?').bind(sessionId).run();
+    return jsonError('Unable to create a session ticket', 503);
+  }
   const ticket = await response.json<{ ticket: string; expiresAt: number }>();
   return secureResponse(Response.json({ ...ticket, sessionId: id.toString() }, { headers: { 'Cache-Control': 'no-store' } }));
 }

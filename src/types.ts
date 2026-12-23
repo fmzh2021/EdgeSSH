@@ -63,6 +63,7 @@ export interface Env {
   SSH_SESSIONS: DurableObjectNamespace;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
+  MAX_ACTIVE_SESSIONS?: string;
 }
 
 export const SSH_MSG_DISCONNECT = 1;
